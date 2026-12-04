@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import dataclass
 from datetime import datetime
-import queue
 import math
+import os
+from pathlib import Path
+import queue
+import tempfile
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
-from pathlib import Path
 from typing import TextIO
 
 import serial
@@ -34,6 +37,15 @@ DISTANCE_COLOR_STOPS = (
 )
 REPORT_BUFFER_SIZE = 2048
 UINT32_MAX = 0xFFFFFFFF
+TARGET_LOG_FRAMES = 3
+ZONES_PER_FRAME = 64
+
+
+@dataclass(frozen=True)
+class LogPoseInput:
+    yaw: float
+    distance: float
+    angle: float
 
 
 def parse_frame_timing_line(line: str) -> tuple[int, int, int | None] | None:
@@ -237,8 +249,16 @@ class VL53L8CXViewer(tk.Tk):
         self.read_duration_us: int | None = None
         self._frame_metadata_seen = False
         self.firmware_error: str | None = None
+
         self.log_file: TextIO | None = None
         self.log_path: str | None = None
+        self._log_tmp_path: Path | None = None
+        self._log_final_path: Path | None = None
+        self._log_pose: LogPoseInput | None = None
+        self._logged_frames = 0
+        self._logged_frame_open = False
+        self._logged_frame_zones: set[int] = set()
+        self._logged_frame_records: list[tuple] = []
 
         self.port_var = tk.StringVar()
         self.baud_var = tk.StringVar(value="230400")
@@ -387,31 +407,149 @@ class VL53L8CXViewer(tk.Tk):
         self.canvas.pack(side="left", fill="both", expand=True, padx=(12, 0))
         self.canvas.bind("<Configure>", self._draw_grid)
 
+    def _prompt_log_pose(self) -> LogPoseInput | None:
+        dialog = tk.Toplevel(self)
+        dialog.title("Sensor Pose Metadata")
+        dialog.configure(background=PANEL)
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        dialog.grab_set()
+
+        tk.Label(
+            dialog,
+            text="Enter pose for this 3-read log:",
+            foreground=FOREGROUND,
+            background=PANEL,
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(14, 10))
+
+        entries: dict[str, tk.Entry] = {}
+        fields = (
+            ("yaw", "Yaw:"),
+            ("distance", "Distance:"),
+            ("angle", "Angle:"),
+        )
+        for idx, (key, label_text) in enumerate(fields, start=1):
+            tk.Label(
+                dialog, text=label_text, foreground=FOREGROUND, background=PANEL
+            ).grid(row=idx, column=0, sticky="w", padx=(14, 8), pady=5)
+            entry = tk.Entry(
+                dialog,
+                width=18,
+                background="#0f1725",
+                foreground=FOREGROUND,
+                insertbackground=FOREGROUND,
+                relief="flat",
+            )
+            entry.grid(row=idx, column=1, sticky="ew", padx=(0, 14), pady=5, ipady=4)
+            entries[key] = entry
+
+        entries["yaw"].focus_set()
+        result: list[LogPoseInput | None] = [None]
+
+        def on_submit(_: tk.Event | None = None) -> None:
+            try:
+                yaw = float(entries["yaw"].get().strip())
+                distance = float(entries["distance"].get().strip())
+                angle = float(entries["angle"].get().strip())
+                if not (
+                    math.isfinite(yaw)
+                    and math.isfinite(distance)
+                    and math.isfinite(angle)
+                ):
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror(
+                    "Invalid input",
+                    "Enter valid finite numbers for yaw, distance, and angle.",
+                    parent=dialog,
+                )
+                return
+            result[0] = LogPoseInput(yaw=yaw, distance=distance, angle=angle)
+            dialog.destroy()
+
+        def on_cancel() -> None:
+            dialog.destroy()
+
+        dialog.protocol("WM_DELETE_WINDOW", on_cancel)
+        dialog.bind("<Return>", on_submit)
+        dialog.bind("<Escape>", lambda _: on_cancel())
+
+        btn_row = tk.Frame(dialog, background=PANEL)
+        btn_row.grid(row=4, column=0, columnspan=2, sticky="e", padx=14, pady=(10, 14))
+        tk.Button(
+            btn_row,
+            text="Cancel",
+            command=on_cancel,
+            background="#26354a",
+            foreground=FOREGROUND,
+            relief="flat",
+            padx=12,
+            pady=5,
+        ).pack(side="left", padx=(0, 8))
+        tk.Button(
+            btn_row,
+            text="Start",
+            command=on_submit,
+            background="#0ea5e9",
+            foreground="#06111e",
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=12,
+            pady=5,
+        ).pack(side="left")
+
+        self.wait_window(dialog)
+        return result[0]
+
     def _toggle_logging(self) -> None:
-        if self.log_file is not None:
-            self._stop_logging()
+        if self._log_tmp_path is not None:
+            self._stop_logging(commit=self._logged_frames == TARGET_LOG_FRAMES)
+            return
+
+        pose = self._prompt_log_pose()
+        if pose is None:
             return
 
         log_file: TextIO | None = None
+        tmp_path: Path | None = None
+        final_path: Path | None = None
         timestamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S_%f")
-        counter = 0
+
         try:
             directory = Path(__file__).resolve().parent / "LOGS"
             directory.mkdir(exist_ok=True)
+            counter = 0
             while True:
                 suffix = f"_{counter}" if counter else ""
-                path = directory / f"vl53l8cx_log_{timestamp}{suffix}.csv"
-                try:
-                    log_file = path.open("x", newline="", encoding="utf-8")
+                final_path = directory / f"vl53l8cx_log_{timestamp}{suffix}.csv"
+                if not final_path.exists():
                     break
-                except FileExistsError:
-                    counter += 1
+                counter += 1
+
+            fd, raw_tmp = tempfile.mkstemp(
+                prefix=".tmp_vl53_", suffix=".csv", dir=str(directory)
+            )
+            os.close(fd)
+            tmp_path = Path(raw_tmp)
+            log_file = tmp_path.open("w", newline="", encoding="utf-8")
             csv.writer(log_file).writerow((
-                "record_type", "host_time", "frame", "uptime_ms",
-                "interrupt_interval_ms", "read_duration_us", "zone",
-                "distance_mm", "status",
+                "record_type",
+                "host_time",
+                "logged_frame",
+                "source_frame",
+                "uptime_ms",
+                "interrupt_interval_ms",
+                "read_duration_us",
+                "zone",
+                "distance_mm",
+                "status",
+                "yaw",
+                "distance",
+                "angle",
             ))
             log_file.flush()
+            os.fsync(log_file.fileno())
         except OSError as error:
             detail = str(error)
             if log_file is not None:
@@ -419,37 +557,164 @@ class VL53L8CXViewer(tk.Tk):
                     log_file.close()
                 except OSError as close_error:
                     detail += f"\nCould not close the log file: {close_error}"
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError as unlink_error:
+                    detail += f"\nCould not remove temporary file: {unlink_error}"
             messagebox.showerror("CSV logging error", detail, parent=self)
             return
 
         self.log_file = log_file
-        self.log_path = str(path)
-        self.log_status_var.set(f"Logging to {path.name}")
+        self._log_tmp_path = tmp_path
+        self._log_final_path = final_path
+        self._log_pose = pose
+        self._logged_frames = 0
+        self._logged_frame_open = False
+        self._logged_frame_zones.clear()
+        self._logged_frame_records.clear()
+        self.log_path = str(final_path)
+        self.log_status_var.set(
+            f"Logging 0/{TARGET_LOG_FRAMES} reads to {final_path.name}"
+        )
         self.log_button.configure(text="Stop CSV logging")
 
-    def _stop_logging(self, error: OSError | None = None) -> None:
+    def _create_log_row(
+        self,
+        record_type: str,
+        zone: int | None = None,
+        distance_mm: int | None = None,
+        status: int | None = None,
+    ) -> tuple:
+        return (
+            record_type,
+            datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            self._logged_frames + 1,
+            self.frame_count,
+            self.frame_timestamp_ms,
+            self.measurement_interval_ms,
+            self.read_duration_us,
+            zone,
+            distance_mm,
+            status,
+            self._log_pose.yaw if self._log_pose is not None else None,
+            self._log_pose.distance if self._log_pose is not None else None,
+            self._log_pose.angle if self._log_pose is not None else None,
+        )
+
+    def _discard_current_logged_frame(self) -> None:
+        self._logged_frame_open = False
+        self._logged_frame_zones.clear()
+        self._logged_frame_records.clear()
+
+    def _complete_current_logged_frame(self) -> None:
+        if (
+            not self._logged_frame_open
+            or len(self._logged_frame_zones) != ZONES_PER_FRAME
+            or self.log_file is None
+        ):
+            return
+
+        try:
+            writer = csv.writer(self.log_file)
+            writer.writerows(self._logged_frame_records)
+            self.log_file.flush()
+            os.fsync(self.log_file.fileno())
+        except OSError as error:
+            self._stop_logging(error=error, commit=False)
+            return
+
+        self._logged_frames += 1
+        self._discard_current_logged_frame()
+
+        if self._log_final_path is not None:
+            self.log_status_var.set(
+                f"Logging {self._logged_frames}/{TARGET_LOG_FRAMES} reads "
+                f"to {self._log_final_path.name}"
+            )
+
+        if self._logged_frames == TARGET_LOG_FRAMES:
+            self._stop_logging(commit=True)
+
+    def _stop_logging(
+        self, error: OSError | None = None, commit: bool = True
+    ) -> None:
         log_file = self.log_file
-        path = self.log_path or "CSV log"
+        tmp_path = self._log_tmp_path
+        final_path = self._log_final_path
+        display_name = final_path.name if final_path else (self.log_path or "CSV log")
+
+        should_commit = (
+            commit
+            and error is None
+            and self._logged_frames == TARGET_LOG_FRAMES
+        )
+
         self.log_file = None
+        self._log_tmp_path = None
+        self._log_final_path = None
+        self._log_pose = None
+        self._discard_current_logged_frame()
         self.log_path = None
         self.log_button.configure(text="Start CSV logging")
-        self.log_status_var.set(f"Saved {Path(path).name}" if log_file else "Not logging")
 
-        close_error = None
+        close_error: OSError | None = None
         if log_file is not None:
+            try:
+                log_file.flush()
+                os.fsync(log_file.fileno())
+            except OSError as flush_error:
+                if error is None:
+                    error = flush_error
+                should_commit = False
             try:
                 log_file.close()
             except OSError as caught_error:
                 close_error = caught_error
+                should_commit = False
 
-        if error is not None or close_error is not None:
-            detail = f"Could not write to {path}: {error}" if error else ""
-            if close_error is not None:
-                if detail:
-                    detail += "\n"
-                detail += f"Could not close {path}: {close_error}"
-            self.log_status_var.set("Logging stopped with an error")
-            messagebox.showerror("CSV logging error", detail, parent=self)
+        if error is not None or close_error is not None or not should_commit:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError as unlink_error:
+                    if error is None:
+                        error = unlink_error
+
+            if error is not None or close_error is not None:
+                detail = f"Could not write to {display_name}: {error}" if error else ""
+                if close_error is not None:
+                    if detail:
+                        detail += "\n"
+                    detail += f"Could not close {display_name}: {close_error}"
+                self.log_status_var.set("Logging stopped with an error")
+                messagebox.showerror("CSV logging error", detail, parent=self)
+            elif self._logged_frames == TARGET_LOG_FRAMES:
+                self.log_status_var.set("Not logging")
+            else:
+                self.log_status_var.set(
+                    f"Log discarded: {self._logged_frames}/{TARGET_LOG_FRAMES} "
+                    "complete reads"
+                )
+            return
+
+        if tmp_path is not None and final_path is not None and tmp_path.exists():
+            try:
+                os.replace(tmp_path, final_path)
+                self.log_status_var.set(f"Saved {final_path.name}")
+            except OSError as replace_error:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self.log_status_var.set("Logging stopped with an error")
+                messagebox.showerror(
+                    "CSV logging error",
+                    f"Could not finalize {display_name}: {replace_error}",
+                    parent=self,
+                )
+        else:
+            self.log_status_var.set("Not logging")
 
     def _write_log_record(
         self,
@@ -458,27 +723,48 @@ class VL53L8CXViewer(tk.Tk):
         distance_mm: int | None = None,
         status: int | None = None,
     ) -> None:
-        if self.log_file is None:
+        if self.log_file is None or self._log_pose is None:
             return
 
-        try:
-            if record_type == "frame":
-                self.log_file.flush()
-            csv.writer(self.log_file).writerow((
-                record_type,
-                datetime.now().astimezone().isoformat(timespec="milliseconds"),
-                self.frame_count,
-                self.frame_timestamp_ms,
-                self.measurement_interval_ms,
-                self.read_duration_us,
+        if record_type == "frame":
+            self._discard_current_logged_frame()
+
+            if self._logged_frames >= TARGET_LOG_FRAMES:
+                self._stop_logging(commit=True)
+                return
+
+            self._logged_frame_open = True
+            self._logged_frame_records.append(self._create_log_row("frame"))
+            return
+
+        if record_type == "empty_frame":
+            self._discard_current_logged_frame()
+            return
+
+        if record_type != "measurement":
+            return
+
+        if not self._logged_frame_open:
+            return
+
+        if zone is None or not 0 <= zone < ZONES_PER_FRAME:
+            return
+
+        if zone in self._logged_frame_zones:
+            return
+
+        self._logged_frame_zones.add(zone)
+        self._logged_frame_records.append(
+            self._create_log_row(
+                "measurement",
                 zone,
                 distance_mm,
                 status,
-            ))
-            if record_type == "empty_frame":
-                self.log_file.flush()
-        except OSError as error:
-            self._stop_logging(error)
+            )
+        )
+
+        if len(self._logged_frame_zones) == ZONES_PER_FRAME:
+            self._complete_current_logged_frame()
 
     def refresh_ports(self) -> None:
         previous = self.port_var.get()
@@ -595,6 +881,7 @@ class VL53L8CXViewer(tk.Tk):
             self._frame_metadata_seen = True
             self._write_log_record("frame")
             return True
+
         if normalized == "zone,distance_mm,status":
             self.firmware_error = None
             self.current_frame_zones.clear()
@@ -606,6 +893,7 @@ class VL53L8CXViewer(tk.Tk):
                 self._write_log_record("frame")
             self._frame_metadata_seen = False
             return True
+
         if normalized == "none":
             self._write_log_record("empty_frame")
             return True
@@ -613,6 +901,7 @@ class VL53L8CXViewer(tk.Tk):
         measurement = parse_measurement_line(line)
         if measurement is None:
             return False
+
         zone, distance_mm, status = measurement
         self.measurements[zone] = (distance_mm, status)
         self.current_frame_zones.add(zone)
@@ -748,8 +1037,8 @@ class VL53L8CXViewer(tk.Tk):
             )
 
     def _close(self) -> None:
-        if self.log_file is not None:
-            self._stop_logging()
+        if self._log_tmp_path is not None:
+            self._stop_logging(commit=self._logged_frames == TARGET_LOG_FRAMES)
         if self.stop_event is not None:
             self.stop_event.set()
         self.destroy()
