@@ -133,6 +133,4 @@ For more information about the viewer's matrix, overlays, timing display, and
 CSV format, see [Scripts/README.md](Scripts/README.md).
 
 ## TODO
-- Fix logger so it only logs three full sensor reads(3 x 64)
-- logger logs user inputed yaw of sensor, distance and angle
-- everything logged into one file and not susceptible to corrupts
+All done :)
