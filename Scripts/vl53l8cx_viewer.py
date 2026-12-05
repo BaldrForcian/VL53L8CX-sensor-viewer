@@ -257,8 +257,7 @@ class VL53L8CXViewer(tk.Tk):
         self._log_pose: LogPoseInput | None = None
         self._logged_frames = 0
         self._logged_frame_open = False
-        self._logged_frame_zones: set[int] = set()
-        self._logged_frame_records: list[tuple] = []
+        self._logged_frame_zones: dict[int, int] = {}
 
         self.port_var = tk.StringVar()
         self.baud_var = tk.StringVar(value="230400")
@@ -492,7 +491,7 @@ class VL53L8CXViewer(tk.Tk):
             text="Start",
             command=on_submit,
             background="#0ea5e9",
-            foreground="#06111e",
+            foreground=FOREGROUND,
             relief="flat",
             font=("Segoe UI", 9, "bold"),
             padx=12,
@@ -504,7 +503,7 @@ class VL53L8CXViewer(tk.Tk):
 
     def _toggle_logging(self) -> None:
         if self._log_tmp_path is not None:
-            self._stop_logging(commit=self._logged_frames == TARGET_LOG_FRAMES)
+            self._stop_logging(commit=False)
             return
 
         pose = self._prompt_log_pose()
@@ -533,21 +532,11 @@ class VL53L8CXViewer(tk.Tk):
             os.close(fd)
             tmp_path = Path(raw_tmp)
             log_file = tmp_path.open("w", newline="", encoding="utf-8")
-            csv.writer(log_file).writerow((
-                "record_type",
-                "host_time",
-                "logged_frame",
-                "source_frame",
-                "uptime_ms",
-                "interrupt_interval_ms",
-                "read_duration_us",
-                "zone",
-                "distance_mm",
-                "status",
-                "yaw",
-                "distance",
-                "angle",
-            ))
+            headers = (
+                ["frame", "yaw", "distance_mm", "angle"]
+                + [f"zone_{zone}" for zone in range(ZONES_PER_FRAME)]
+            )
+            csv.writer(log_file).writerow(headers)
             log_file.flush()
             os.fsync(log_file.fileno())
         except OSError as error:
@@ -572,52 +561,38 @@ class VL53L8CXViewer(tk.Tk):
         self._logged_frames = 0
         self._logged_frame_open = False
         self._logged_frame_zones.clear()
-        self._logged_frame_records.clear()
         self.log_path = str(final_path)
         self.log_status_var.set(
-            f"Logging 0/{TARGET_LOG_FRAMES} reads to {final_path.name}"
+            f"Logging 0/{TARGET_LOG_FRAMES} frames to {final_path.name}"
         )
         self.log_button.configure(text="Stop CSV logging")
-
-    def _create_log_row(
-        self,
-        record_type: str,
-        zone: int | None = None,
-        distance_mm: int | None = None,
-        status: int | None = None,
-    ) -> tuple:
-        return (
-            record_type,
-            datetime.now().astimezone().isoformat(timespec="milliseconds"),
-            self._logged_frames + 1,
-            self.frame_count,
-            self.frame_timestamp_ms,
-            self.measurement_interval_ms,
-            self.read_duration_us,
-            zone,
-            distance_mm,
-            status,
-            self._log_pose.yaw if self._log_pose is not None else None,
-            self._log_pose.distance if self._log_pose is not None else None,
-            self._log_pose.angle if self._log_pose is not None else None,
-        )
 
     def _discard_current_logged_frame(self) -> None:
         self._logged_frame_open = False
         self._logged_frame_zones.clear()
-        self._logged_frame_records.clear()
 
     def _complete_current_logged_frame(self) -> None:
         if (
             not self._logged_frame_open
             or len(self._logged_frame_zones) != ZONES_PER_FRAME
             or self.log_file is None
+            or self._log_pose is None
         ):
             return
 
         try:
-            writer = csv.writer(self.log_file)
-            writer.writerows(self._logged_frame_records)
+            distances = [
+                self._logged_frame_zones[zone]
+                for zone in range(ZONES_PER_FRAME)
+            ]
+            row = [
+                self._logged_frames + 1,
+                self._log_pose.yaw,
+                self._log_pose.distance,
+                self._log_pose.angle,
+                *distances,
+            ]
+            csv.writer(self.log_file).writerow(row)
             self.log_file.flush()
             os.fsync(self.log_file.fileno())
         except OSError as error:
@@ -629,7 +604,7 @@ class VL53L8CXViewer(tk.Tk):
 
         if self._log_final_path is not None:
             self.log_status_var.set(
-                f"Logging {self._logged_frames}/{TARGET_LOG_FRAMES} reads "
+                f"Logging {self._logged_frames}/{TARGET_LOG_FRAMES} frames "
                 f"to {self._log_final_path.name}"
             )
 
@@ -694,7 +669,7 @@ class VL53L8CXViewer(tk.Tk):
             else:
                 self.log_status_var.set(
                     f"Log discarded: {self._logged_frames}/{TARGET_LOG_FRAMES} "
-                    "complete reads"
+                    "complete frames"
                 )
             return
 
@@ -727,14 +702,12 @@ class VL53L8CXViewer(tk.Tk):
             return
 
         if record_type == "frame":
-            self._discard_current_logged_frame()
-
             if self._logged_frames >= TARGET_LOG_FRAMES:
                 self._stop_logging(commit=True)
                 return
 
+            self._discard_current_logged_frame()
             self._logged_frame_open = True
-            self._logged_frame_records.append(self._create_log_row("frame"))
             return
 
         if record_type == "empty_frame":
@@ -753,15 +726,10 @@ class VL53L8CXViewer(tk.Tk):
         if zone in self._logged_frame_zones:
             return
 
-        self._logged_frame_zones.add(zone)
-        self._logged_frame_records.append(
-            self._create_log_row(
-                "measurement",
-                zone,
-                distance_mm,
-                status,
-            )
-        )
+        if distance_mm is None:
+            return
+
+        self._logged_frame_zones[zone] = distance_mm
 
         if len(self._logged_frame_zones) == ZONES_PER_FRAME:
             self._complete_current_logged_frame()
@@ -1038,7 +1006,7 @@ class VL53L8CXViewer(tk.Tk):
 
     def _close(self) -> None:
         if self._log_tmp_path is not None:
-            self._stop_logging(commit=self._logged_frames == TARGET_LOG_FRAMES)
+            self._stop_logging(commit=False)
         if self.stop_event is not None:
             self.stop_event.set()
         self.destroy()
