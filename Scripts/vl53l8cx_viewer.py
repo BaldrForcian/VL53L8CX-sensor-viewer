@@ -39,6 +39,10 @@ REPORT_BUFFER_SIZE = 2048
 UINT32_MAX = 0xFFFFFFFF
 TARGET_LOG_FRAMES = 3
 ZONES_PER_FRAME = 64
+# A frame is logged once the next frame starts, as long as at least this many
+# zones returned a target; zones without a return are written as empty cells.
+# (Waiting for all 64 zones made logging stall whenever a zone saw nothing.)
+MIN_LOGGED_ZONES = 32
 
 
 @dataclass(frozen=True)
@@ -574,7 +578,7 @@ class VL53L8CXViewer(tk.Tk):
     def _complete_current_logged_frame(self) -> None:
         if (
             not self._logged_frame_open
-            or len(self._logged_frame_zones) != ZONES_PER_FRAME
+            or len(self._logged_frame_zones) < MIN_LOGGED_ZONES
             or self.log_file is None
             or self._log_pose is None
         ):
@@ -582,7 +586,7 @@ class VL53L8CXViewer(tk.Tk):
 
         try:
             distances = [
-                self._logged_frame_zones[zone]
+                self._logged_frame_zones.get(zone, "")
                 for zone in range(ZONES_PER_FRAME)
             ]
             row = [
@@ -706,6 +710,10 @@ class VL53L8CXViewer(tk.Tk):
                 self._stop_logging(commit=True)
                 return
 
+            # The previous frame is finished: log it even if some zones saw nothing.
+            self._complete_current_logged_frame()
+            if self.log_file is None:  # that was the last frame; logging stopped
+                return
             self._discard_current_logged_frame()
             self._logged_frame_open = True
             return
